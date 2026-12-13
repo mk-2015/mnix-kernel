@@ -1,0 +1,61 @@
+ENTRY(_start)
+
+SECTIONS
+{
+    . = 0xffffffff80000000;
+    __kernel_start = .;
+
+    .text ALIGN(CONSTANT(COMMONPAGESIZE)) :
+    {
+        *(.text.boot)
+        *(.text .text.*)
+    }
+
+    .rodata ALIGN(CONSTANT(COMMONPAGESIZE)) :
+    {
+        *(.rodata .rodata.*)
+    }
+
+    .serial_probes ALIGN(8) :
+    {
+        __serial_probe_start = .;
+        KEEP(*(.serial_probes))
+        . = ALIGN(8);
+        __serial_probe_end = .;
+    }
+
+    .data ALIGN(CONSTANT(COMMONPAGESIZE)) :
+    {
+        *(.data .data.*)
+    }
+
+    .limine_requests ALIGN(8) :
+    {
+        KEEP(*(.limine_requests))
+    }
+
+    .driver_subsystems ALIGN(48) :
+    {
+        __driver_subsystems_start = .;
+        KEEP(*(.driver_subsystems))
+        __driver_subsystems_end = .;
+    }
+
+    .bss ALIGN(CONSTANT(COMMONPAGESIZE)) :
+    {
+        __bss_start = .;
+        *(COMMON)
+        *(.bss .bss.*)
+        __bss_end = .;
+    }
+
+    __kernel_end = .;
+
+    /DISCARD/ :
+    {
+        *(.comment)
+        *(.eh_frame)
+        *(.note.GNU-stack)
+        *(.note.gnu.property)
+    }
+}
