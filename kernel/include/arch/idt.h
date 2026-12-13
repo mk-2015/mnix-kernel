@@ -1,5 +1,4 @@
-#ifndef MNIX_ARCH_IDT_H
-#define MNIX_ARCH_IDT_H
+#pragma once
 
 #include <stdint.h>
 
@@ -12,5 +11,3 @@ struct interrupt_frame {
 } __attribute__((packed));
 
 void idt_init(void);
-
-#endif

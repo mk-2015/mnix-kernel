@@ -1,11 +1,12 @@
 #include <sched/kthread.h>
+#include <sched/sched.h>
 #include <mm/heap.h>
 #include <common.h>
 
 static struct kthread *g_kthreads = NULL;
-static ktid_t g_next_tid = 1;
+static tid_t g_next_tid = 1;
 
-static struct kthread *kthread_find(ktid_t tid)
+static struct kthread *kthread_find(tid_t tid)
 {
     struct kthread *cur = g_kthreads;
     while (cur) {
@@ -46,13 +47,13 @@ static void kthread_entry_adapter(void *raw_kt)
     kthread_exit(ret);
 }
 
-static void kthread_on_exit(struct sched_entity *se)
+static void kthread_on_exit(struct task *t)
 {
-    if (!se || !se->owner) {
+    if (!t || !t->owner) {
         return;
     }
-    struct kthread *kt = (struct kthread *)se->owner;
-    struct sched_entity *waiter = kt->joiner;
+    struct kthread *kt = (struct kthread *)t->owner;
+    task_t *waiter = kt->joiner;
     kt->joiner = NULL;
 
     if (kt->detached) {
@@ -62,16 +63,16 @@ static void kthread_on_exit(struct sched_entity *se)
     }
 
     if (waiter) {
-        sched_wake(waiter);
+        try_to_wake_up(waiter);
     }
 }
 
-static void kthread_reap(struct sched_entity *se)
+static void kthread_reap(struct task *t)
 {
-    if (!se || !se->owner) {
+    if (!t || !t->owner) {
         return;
     }
-    struct kthread *kt = (struct kthread *)se->owner;
+    struct kthread *kt = (struct kthread *)t->owner;
 
     /* Only free detached zombies automatically; joinable ones stay until kthread_join */
     if (kt->state != KTHREAD_DETACHED_ZOMBIE && !kt->joined) {
@@ -80,14 +81,14 @@ static void kthread_reap(struct sched_entity *se)
 
     kthread_unregister(kt);
     kt->state = KTHREAD_UNUSED;
-    if (se->stack_base) {
-        kfree(se->stack_base);
-        se->stack_base = NULL;
+    if (t->stack_base) {
+        kfree(t->stack_base);
+        t->stack_base = NULL;
     }
     kfree(kt);
 }
 
-static const struct sched_ops g_kthread_sched_ops = {
+static const struct task_ops g_kthread_task_ops = {
     .on_exit = kthread_on_exit,
     .reap    = kthread_reap
 };
@@ -98,7 +99,7 @@ void kthread_subsys_init(void)
     g_next_tid = 1;
 }
 
-int kthread_create(ktid_t *tid_out,
+int kthread_create(tid_t *tid_out,
                    const struct kthread_attr *attr,
                    void *(*start_routine)(void *),
                    void *arg)
@@ -136,19 +137,19 @@ int kthread_create(ktid_t *tid_out,
     strncpy(kt->name, src_name, KTHREAD_NAME_MAX - 1U);
     kt->name[KTHREAD_NAME_MAX - 1U] = '\0';
 
-    sched_entity_init(&kt->se,
-                      kt->tid,
-                      stack,
-                      stack_sz,
-                      kthread_entry_adapter,
-                      kt,
-                      false,
-                      kt,
-                      &g_kthread_sched_ops);
-    kt->se.state = SCHED_RUNNABLE;
+    task_init(&kt->task,
+              (pid_t)kt->tid,
+              stack,
+              stack_sz,
+              kthread_entry_adapter,
+              kt,
+              false,
+              kt,
+              &g_kthread_task_ops);
+    kt->task.state = TASK_RUNNING;
 
     kthread_register(kt);
-    sched_enqueue(&kt->se);
+    sched_enqueue(&kt->task);
 
     if (tid_out) {
         *tid_out = kt->tid;
@@ -158,8 +159,8 @@ int kthread_create(ktid_t *tid_out,
 
 void kthread_exit(void *retval)
 {
-    struct sched_entity *se = sched_current();
-    struct kthread *kt = (se && se->owner) ? (struct kthread *)se->owner : NULL;
+    task_t *t = sched_current_task();
+    struct kthread *kt = (t && t->owner) ? (struct kthread *)t->owner : NULL;
 
     if (kt) {
         kt->retval = retval;
@@ -167,12 +168,12 @@ void kthread_exit(void *retval)
                                  : KTHREAD_JOINABLE_ZOMBIE;
     }
 
-    sched_mark_zombie(se);
+    task_mark_zombie(t);
 
     if (kt && kt->joiner) {
-        struct sched_entity *waiter = kt->joiner;
+        task_t *waiter = kt->joiner;
         kt->joiner = NULL;
-        sched_wake(waiter);
+        try_to_wake_up(waiter);
     }
 
     sched_yield();
@@ -181,16 +182,16 @@ void kthread_exit(void *retval)
     }
 }
 
-int kthread_join(ktid_t tid, void **retval_out)
+int kthread_join(tid_t tid, void **retval_out)
 {
     struct kthread *target = kthread_find(tid);
     if (!target || target->detached) {
         return -1;
     }
 
-    struct sched_entity *self_se = sched_current();
-    struct kthread *self_kt = (self_se && self_se->owner)
-                             ? (struct kthread *)self_se->owner
+    task_t *self_t = sched_current_task();
+    struct kthread *self_kt = (self_t && self_t->owner)
+                             ? (struct kthread *)self_t->owner
                              : NULL;
 
     for (;;) {
@@ -199,7 +200,7 @@ int kthread_join(ktid_t tid, void **retval_out)
             break;
         }
 
-        target->joiner = self_se;
+        target->joiner = self_t;
         if (self_kt) {
             self_kt->state = KTHREAD_BLOCKED;
         }
@@ -213,7 +214,7 @@ int kthread_join(ktid_t tid, void **retval_out)
             break;
         }
 
-        sched_block(SCHED_BLOCKED);
+        sched_block(TASK_INTERRUPTIBLE);
 
         if (self_kt) {
             self_kt->state = KTHREAD_RUNNABLE;
@@ -226,11 +227,11 @@ int kthread_join(ktid_t tid, void **retval_out)
 
     target->joined = true;
     target->state = KTHREAD_DETACHED_ZOMBIE;
-    sched_mark_zombie(&target->se);
+    task_mark_zombie(&target->task);
     return 0;
 }
 
-int kthread_detach(ktid_t tid)
+int kthread_detach(tid_t tid)
 {
     struct kthread *target = kthread_find(tid);
     if (!target || target->joined) {
@@ -239,7 +240,7 @@ int kthread_detach(ktid_t tid)
     target->detached = true;
     if (target->state == KTHREAD_JOINABLE_ZOMBIE) {
         target->state = KTHREAD_DETACHED_ZOMBIE;
-        sched_mark_zombie(&target->se);
+        task_mark_zombie(&target->task);
     }
     return 0;
 }
@@ -251,6 +252,6 @@ void kthread_yield(void)
 
 struct kthread *kthread_self(void)
 {
-    struct sched_entity *se = sched_current();
-    return (se && se->owner) ? (struct kthread *)se->owner : NULL;
+    task_t *t = sched_current_task();
+    return (t && t->owner) ? (struct kthread *)t->owner : NULL;
 }

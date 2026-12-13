@@ -5,8 +5,9 @@
 #include <sched/sched.h>
 
 struct sema_waiter {
-    struct sched_entity *se;
+    task_t *task;
     struct sema_waiter  *next;
+    uint32_t units;
 };
 
 struct semaphore {

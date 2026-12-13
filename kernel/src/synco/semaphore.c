@@ -1,4 +1,5 @@
 #include <sync/semaphore.h>
+#include <sched/sched.h>
 #include <sched/kthread.h>
 #include <mm/heap.h>
 
@@ -36,9 +37,14 @@ int sema_down(struct semaphore *sem, uint32_t units)
         return -1;
     }
 
-    struct kthread *self = kthread_self();
+    task_t *self = sched_current_task();
     if (!self) {
-        /* Early boot / non-kthread fallback: spin with yield */
+        struct kthread *kt = kthread_self();
+        self = kt ? &kt->task : NULL;
+    }
+
+    if (!self || self->is_idle) {
+        /* Early boot / idle fallback: spin with yield */
         for (;;) {
             if (sema_try_down(sem, units) == 0) {
                 return 0;
@@ -48,7 +54,8 @@ int sema_down(struct semaphore *sem, uint32_t units)
     }
 
     struct sema_waiter waiter = {
-        .se = &self->se,
+        .task = self,
+        .units = units,
         .next = NULL
     };
 
@@ -56,10 +63,12 @@ int sema_down(struct semaphore *sem, uint32_t units)
         uint64_t flags = (uint64_t)spin_lock_irqsave(&sem->lock);
         if (sem->count >= units) {
             sem->count -= units;
+            self->state = TASK_RUNNING;
             spin_unlock_irqrestore(&sem->lock, flags);
             return 0;
         }
 
+        waiter.units = units;
         waiter.next = NULL;
         if (sem->wait_tail) {
             sem->wait_tail->next = &waiter;
@@ -69,14 +78,14 @@ int sema_down(struct semaphore *sem, uint32_t units)
             sem->wait_tail = &waiter;
         }
 
-        /* Mark blocked before releasing lock so a concurrent sema_up
+        /* Mark interruptible before releasing sem->lock so a concurrent sema_up
            either unlinks us and wakes us or sees us queued */
-        self->se.state = SCHED_BLOCKED;
+        self->state = TASK_INTERRUPTIBLE;
         spin_unlock_irqrestore(&sem->lock, flags);
 
         sched_yield();
 
-        /* Remove waiter if still queued on spurious wakeup */
+        /* Unlink waiter if still queued after waking */
         flags = (uint64_t)spin_lock_irqsave(&sem->lock);
         struct sema_waiter **cur = &sem->wait_head;
         struct sema_waiter *prev = NULL;
@@ -91,6 +100,8 @@ int sema_down(struct semaphore *sem, uint32_t units)
             prev = *cur;
             cur = &(*cur)->next;
         }
+        waiter.next = NULL;
+        self->state = TASK_RUNNING;
         spin_unlock_irqrestore(&sem->lock, flags);
     }
 }
@@ -107,13 +118,16 @@ void sema_up(struct semaphore *sem, uint32_t units)
 
     while (sem->wait_head && sem->count > 0U) {
         struct sema_waiter *w = sem->wait_head;
+        if (w->units > sem->count) {
+            break;
+        }
         sem->wait_head = w->next;
         if (!sem->wait_head) {
             sem->wait_tail = NULL;
         }
         w->next = NULL;
-        if (w->se) {
-            sched_wake(w->se);
+        if (w->task) {
+            try_to_wake_up(w->task);
         }
     }
     spin_unlock_irqrestore(&sem->lock, flags);

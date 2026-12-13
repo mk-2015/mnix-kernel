@@ -1,44 +1,130 @@
 #include <sched/sched.h>
+#include <smp/smp.h>
 #include <time.h>
 #include <mm/heap.h>
+#include <stddef.h>
 
-extern void kthread_context_switch(uint64_t *prev_rsp, uint64_t next_rsp);
+#include <common.h>
+#include <util.h>
 
-static struct sched_entity *g_current = NULL;
-static struct sched_entity *g_idle = NULL;
-static struct sched_entity *g_rq_head = NULL;
-static struct sched_entity *g_rq_tail = NULL;
-static struct sched_entity *g_reap_list = NULL;
-static struct sched_entity *g_sleep_head = NULL;
+_Static_assert(offsetof(task_t, rsp) == 32, "task_t.rsp offset mismatch in switch.S");
 
-static void sched_push_reap(struct sched_entity *se)
+#ifndef SCHED_MAX_CPUS
+#define SCHED_MAX_CPUS SMP_MAX_CPUS
+#endif
+
+#define IDLE_STACK_SIZE 8192U
+
+struct rq {
+    task_t        *head;
+    task_t        *tail;
+    task_t        *curr;
+    task_t        *idle;
+    task_t         idle_task;
+    uint8_t        idle_stack[IDLE_STACK_SIZE] __attribute__((aligned(16)));
+    bool           ready;
+};
+
+static volatile int g_sched_lock = 0;
+static struct rq    g_runqueues[SCHED_MAX_CPUS];
+static task_t      *g_sleep_head = NULL;
+static task_t      *g_reap_head = NULL;
+
+static inline void rq_lock(void)
 {
-    if (!se || se->is_idle || se == g_current) {
+    while (__atomic_test_and_set(&g_sched_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause");
+    }
+}
+
+static inline void rq_unlock(void)
+{
+    __atomic_clear(&g_sched_lock, __ATOMIC_RELEASE);
+}
+
+static uint32_t sched_cpu_id(void)
+{
+    uint32_t idx = smp_this_cpu_index();
+    return (idx < SCHED_MAX_CPUS) ? idx : 0U;
+}
+
+static struct rq *this_rq(void)
+{
+    uint32_t id = sched_cpu_id();
+    if (id >= SCHED_MAX_CPUS) {
+        id = 0U;
+    }
+    return &g_runqueues[id];
+}
+
+task_t *sched_current_task(void)
+{
+    return this_rq()->curr;
+}
+
+static void rq_push_locked(struct rq *rq, task_t *t)
+{
+    if (!rq || !t || t->is_idle || t->state != TASK_RUNNING) {
         return;
     }
 
-    struct sched_entity *it = g_reap_list;
-    while (it) {
-        if (it == se) {
+    for (task_t *it = rq->head; it; it = it->rq_next) {
+        if (it == t) {
             return;
         }
-        it = it->rq_next;
     }
 
-    se->rq_next = g_reap_list;
-    g_reap_list = se;
+    t->rq_next = NULL;
+    if (!rq->tail) {
+        rq->head = t;
+        rq->tail = t;
+    } else {
+        rq->tail->rq_next = t;
+        rq->tail = t;
+    }
 }
 
-static void sched_drain_reap_list(void)
+static task_t *rq_pop_locked(struct rq *rq)
 {
-    struct sched_entity *cur = g_reap_list;
-    g_reap_list = NULL;
+    if (!rq || !rq->head) {
+        return NULL;
+    }
+
+    task_t *t = rq->head;
+    rq->head = t->rq_next;
+    if (!rq->head) {
+        rq->tail = NULL;
+    }
+    t->rq_next = NULL;
+    return t;
+}
+
+static void reap_push_locked(task_t *t, const task_t *curr)
+{
+    if (!t || t->is_idle || t == curr) {
+        return;
+    }
+
+    for (task_t *it = g_reap_head; it; it = it->reap_next) {
+        if (it == t) {
+            return;
+        }
+    }
+
+    t->reap_next = g_reap_head;
+    g_reap_head = t;
+}
+
+static void reap_drain_locked(const task_t *curr)
+{
+    task_t *cur = g_reap_head;
+    g_reap_head = NULL;
 
     while (cur) {
-        struct sched_entity *next = cur->rq_next;
-        cur->rq_next = NULL;
+        task_t *next = cur->reap_next;
+        cur->reap_next = NULL;
 
-        if (cur != g_current && cur->state == SCHED_ZOMBIE) {
+        if (cur != curr && cur->on_cpu < 0 && cur->state == TASK_ZOMBIE) {
             if (cur->ops && cur->ops->reap) {
                 cur->ops->reap(cur);
             } else if (cur->stack_base) {
@@ -46,237 +132,260 @@ static void sched_drain_reap_list(void)
                 cur->stack_base = NULL;
             }
             cur->stack_size = 0;
-            cur->state = SCHED_UNUSED;
-        } else if (cur->state == SCHED_ZOMBIE) {
-            cur->rq_next = g_reap_list;
-            g_reap_list = cur;
+            cur->state = TASK_UNUSED;
+        } else if (cur->state == TASK_ZOMBIE) {
+            cur->reap_next = g_reap_head;
+            g_reap_head = cur;
         }
 
         cur = next;
     }
 }
 
-void sched_enqueue(struct sched_entity *se)
+static void task_trampoline(void)
 {
-    if (!se || se->is_idle || se->state != SCHED_RUNNABLE) {
-        return;
-    }
-
-    struct sched_entity *it = g_rq_head;
-    while (it) {
-        if (it == se) {
-            return;
-        }
-        it = it->rq_next;
-    }
-
-    se->rq_next = NULL;
-    if (!g_rq_tail) {
-        g_rq_head = se;
-        g_rq_tail = se;
-    } else {
-        g_rq_tail->rq_next = se;
-        g_rq_tail = se;
-    }
-}
-
-static struct sched_entity *sched_dequeue_next(void)
-{
-    if (!g_rq_head) {
-        return NULL;
-    }
-
-    struct sched_entity *se = g_rq_head;
-    g_rq_head = se->rq_next;
-    if (!g_rq_head) {
-        g_rq_tail = NULL;
-    }
-    se->rq_next = NULL;
-    return se;
-}
-
-static void sched_entry_trampoline(void)
-{
-    struct sched_entity *self = g_current;
+    task_t *self = sched_current_task();
     if (self && self->entry) {
         self->entry(self->arg);
     }
     if (self && self->ops && self->ops->on_exit) {
         self->ops->on_exit(self);
     }
-    sched_mark_zombie(self);
+
+    task_mark_zombie(self);
     sched_yield();
+
     for (;;) {
-        __asm__ __volatile__("hlt");
+        __asm__ volatile("hlt");
     }
 }
 
-void sched_entity_init(struct sched_entity *se,
-                       sched_id_t id,
-                       uint8_t *stack_base,
-                       size_t stack_size,
-                       void (*entry)(void *),
-                       void *arg,
-                       bool is_idle,
-                       void *owner,
-                       const struct sched_ops *ops)
+void task_init(task_t *t,
+               pid_t pid,
+               uint8_t *stack_base,
+               size_t stack_size,
+               void (*entry)(void *),
+               void *arg,
+               bool is_idle,
+               void *owner,
+               const struct task_ops *ops)
 {
-    if (!se) {
+    if (!t) {
         return;
     }
 
-    se->id = id;
-    se->state = is_idle ? SCHED_RUNNABLE : SCHED_UNUSED;
-    se->is_idle = is_idle;
-    se->time_slice = 4U;
-    se->slice_left = 4U;
-    se->stack_base = stack_base;
-    se->stack_size = stack_size;
-    se->entry = entry;
-    se->arg = arg;
-    se->owner = owner;
-    se->ops = ops;
-    se->rq_next = NULL;
-    se->wakeup_ns = 0;
-    se->sleep_next = NULL;
+    t->pid = pid;
+    t->tid = pid;
+    t->state = is_idle ? TASK_RUNNING : TASK_UNUSED;
+    t->is_idle = is_idle;
+    t->on_cpu = -1;
+    t->cpu_affinity = -1;
+    t->time_slice = 4U;
+    t->slice_left = 4U;
+    t->vruntime_ns = 0ULL;
+    t->wakeup_ns = 0ULL;
+    t->stack_base = stack_base;
+    t->stack_size = stack_size;
+    t->entry = entry;
+    t->arg = arg;
+    t->owner = owner;
+    t->ops = ops;
+    t->rq_next = NULL;
+    t->sleep_next = NULL;
+    t->reap_next = NULL;
 
-    if (stack_base && stack_size >= sizeof(struct sched_ctx) + 16U) {
+    if (stack_base && stack_size >= sizeof(struct task_context) + 16U) {
         uintptr_t sp = ((uintptr_t)stack_base + stack_size) & ~15ULL;
-        sp -= sizeof(struct sched_ctx);
-        struct sched_ctx *ctx = (struct sched_ctx *)sp;
+        sp -= sizeof(struct task_context);
+        struct task_context *ctx = (struct task_context *)sp;
         ctx->r15 = 0;
         ctx->r14 = 0;
         ctx->r13 = (uint64_t)(uintptr_t)entry;
         ctx->r12 = (uint64_t)(uintptr_t)arg;
         ctx->rbx = 0;
         ctx->rbp = 0;
-        ctx->rip = (uint64_t)(uintptr_t)sched_entry_trampoline;
-        se->rsp = (uint64_t)sp;
+        ctx->rip = (uint64_t)(uintptr_t)task_trampoline;
+        t->rsp = (uint64_t)sp;
     } else {
-        se->rsp = 0;
+        t->rsp = 0;
     }
 }
 
-static void sched_switch_to(enum sched_state prev_new_state)
+void schedule(void)
 {
-    sched_drain_reap_list();
+    rq_lock();
 
-    struct sched_entity *prev = g_current;
+    uint32_t cpu_id = sched_cpu_id();
+    struct rq *rq = &g_runqueues[cpu_id];
+    task_t *prev = rq->curr;
+
+    reap_drain_locked(prev);
+
     if (prev) {
-        if (prev_new_state == SCHED_ZOMBIE) {
-            prev->state = SCHED_ZOMBIE;
-            sched_push_reap(prev);
-        } else if (prev_new_state == SCHED_BLOCKED) {
-            prev->state = SCHED_BLOCKED;
-        } else if (!prev->is_idle && prev->state == SCHED_RUNNING) {
-            prev->state = SCHED_RUNNABLE;
-            sched_enqueue(prev);
-        } else if (prev->is_idle) {
-            prev->state = SCHED_RUNNABLE;
+        prev->on_cpu = -1;
+        if (prev->state == TASK_RUNNING && !prev->is_idle) {
+            rq_push_locked(rq, prev);
         }
     }
 
-    struct sched_entity *next = sched_dequeue_next();
+    task_t *next = rq_pop_locked(rq);
     if (!next) {
-        next = g_idle;
+        next = rq->idle;
     }
 
+    next->on_cpu = (int)cpu_id;
     next->slice_left = next->time_slice;
-    next->state = SCHED_RUNNING;
-    g_current = next;
+    next->state = TASK_RUNNING;
+    rq->curr = next;
 
-    if (prev && !prev->is_idle && prev->state == SCHED_ZOMBIE) {
-        sched_push_reap(prev);
+    rq_unlock();
+
+    if (prev && next && prev != next) {
+        task_switch_arch(prev, next);
+    }
+}
+
+static void sched_init_cpu_slot(uint32_t cpu_idx, pid_t idle_pid)
+{
+    if (cpu_idx >= SCHED_MAX_CPUS) {
+        return;
     }
 
-    if (prev && next != prev) {
-        kthread_context_switch(&prev->rsp, next->rsp);
+    struct rq *rq = &g_runqueues[cpu_idx];
+    if (rq->ready) {
+        return;
     }
+
+    task_init(&rq->idle_task,
+              idle_pid,
+              rq->idle_stack,
+              sizeof(rq->idle_stack),
+              NULL,
+              NULL,
+              true,
+              NULL,
+              NULL);
+    rq->idle_task.state = TASK_RUNNING;
+    rq->idle_task.on_cpu = (int)cpu_idx;
+    rq->idle = &rq->idle_task;
+    rq->curr = &rq->idle_task;
+    rq->head = NULL;
+    rq->tail = NULL;
+    rq->ready = true;
 }
 
 void sched_init(void)
 {
-    static uint8_t idle_stack[8192] __attribute__((aligned(16)));
-    static struct sched_entity idle_se;
+    sched_init_cpu_slot(0U, 0);
+}
 
-    sched_entity_init(&idle_se, 0, idle_stack, sizeof(idle_stack),
-                      NULL, NULL, true, NULL, NULL);
-    idle_se.state = SCHED_RUNNING;
-    g_idle = &idle_se;
-    g_current = &idle_se;
+void sched_ap_init(uint32_t cpu_idx)
+{
+    rq_lock();
+    sched_init_cpu_slot(cpu_idx, (pid_t)cpu_idx);
+    rq_unlock();
+}
+
+void sched_enqueue(task_t *t)
+{
+    if (!t || t->is_idle || t->state != TASK_RUNNING) {
+        return;
+    }
+
+    rq_lock();
+    rq_push_locked(this_rq(), t);
+    rq_unlock();
 }
 
 void sched_yield(void)
 {
-    sched_switch_to(SCHED_RUNNABLE);
+    schedule();
 }
 
-void sched_block(enum sched_state block_state)
+void sched_block(enum task_state block_state)
 {
-    if (block_state != SCHED_BLOCKED) {
-        block_state = SCHED_BLOCKED;
+    if (block_state != TASK_INTERRUPTIBLE && block_state != TASK_UNINTERRUPTIBLE) {
+        block_state = TASK_INTERRUPTIBLE;
     }
-    sched_switch_to(block_state);
+
+    rq_lock();
+    task_t *curr = this_rq()->curr;
+    if (curr && !curr->is_idle) {
+        curr->state = block_state;
+    }
+    rq_unlock();
+
+    schedule();
 }
 
-void sched_wake(struct sched_entity *se)
+void try_to_wake_up(task_t *t)
 {
-    if (!se || se->is_idle) {
+    if (!t || t->is_idle) {
         return;
     }
-    if (se->state == SCHED_BLOCKED) {
-        se->state = SCHED_RUNNABLE;
-        sched_enqueue(se);
+
+    rq_lock();
+    if (t->state == TASK_INTERRUPTIBLE || t->state == TASK_UNINTERRUPTIBLE) {
+        t->state = TASK_RUNNING;
+        t->wakeup_ns = 0ULL;
+        rq_push_locked(this_rq(), t);
     }
+    rq_unlock();
 }
 
-void sched_mark_zombie(struct sched_entity *se)
+void task_mark_zombie(task_t *t)
 {
-    if (!se || se->is_idle) {
+    if (!t || t->is_idle) {
         return;
     }
-    se->state = SCHED_ZOMBIE;
-    sched_push_reap(se);
+
+    rq_lock();
+    t->state = TASK_ZOMBIE;
+    reap_push_locked(t, this_rq()->curr);
+    rq_unlock();
 }
 
-static void sched_wake_expired_sleepers(uint64_t now_ns)
+static void wake_expired_sleepers_locked(uint64_t now_ns, struct rq *rq)
 {
-    struct sched_entity **pp = &g_sleep_head;
+    task_t **pp = &g_sleep_head;
     while (*pp) {
-        struct sched_entity *se = *pp;
-        if (now_ns >= se->wakeup_ns) {
-            *pp = se->sleep_next;
-            se->sleep_next = NULL;
-            se->wakeup_ns = 0;
-            sched_wake(se);
+        task_t *t = *pp;
+        if (now_ns >= t->wakeup_ns) {
+            *pp = t->sleep_next;
+            t->sleep_next = NULL;
+            t->wakeup_ns = 0ULL;
+            if (!t->is_idle &&
+                (t->state == TASK_INTERRUPTIBLE || t->state == TASK_UNINTERRUPTIBLE)) {
+                t->state = TASK_RUNNING;
+                rq_push_locked(rq, t);
+            }
         } else {
-            pp = &se->sleep_next;
+            pp = &t->sleep_next;
         }
     }
 }
 
 void sched_tick(void)
 {
-    sched_wake_expired_sleepers(sched_now_ns());
+    bool need_resched = false;
 
-    if (!g_current || g_current->is_idle) {
-        if (g_rq_head) {
-            sched_switch_to(SCHED_RUNNABLE);
-        }
-        return;
+    rq_lock();
+    struct rq *rq = this_rq();
+    wake_expired_sleepers_locked(timer_now_ns(), rq);
+
+    task_t *curr = rq->curr;
+    if (!curr || curr->is_idle) {
+        need_resched = (rq->head != NULL);
+    } else if (curr->slice_left > 1U) {
+        curr->slice_left--;
+    } else {
+        need_resched = true;
     }
+    rq_unlock();
 
-    if (g_current->slice_left > 1U) {
-        g_current->slice_left--;
-        return;
+    if (need_resched) {
+        schedule();
     }
-
-    sched_switch_to(SCHED_RUNNABLE);
-}
-
-struct sched_entity *sched_current(void)
-{
-    return g_current;
 }
 
 uint64_t sched_now_ns(void)
@@ -284,55 +393,66 @@ uint64_t sched_now_ns(void)
     return timer_now_ns();
 }
 
-static void sched_sleep_insert(struct sched_entity *se, uint64_t wakeup_ns)
+static void sleep_insert_locked(task_t *t, uint64_t wakeup_ns)
 {
-    if (!se || se->is_idle) {
+    if (!t || t->is_idle) {
         return;
     }
 
-    se->wakeup_ns = wakeup_ns;
+    t->wakeup_ns = wakeup_ns;
 
-    /* Avoid duplicate insertion if already in sleep list */
-    struct sched_entity **cur = &g_sleep_head;
-    while (*cur) {
-        if (*cur == se) {
+    for (task_t *it = g_sleep_head; it; it = it->sleep_next) {
+        if (it == t) {
             return;
         }
-        cur = &(*cur)->sleep_next;
     }
 
-    se->sleep_next = g_sleep_head;
-    g_sleep_head = se;
+    t->sleep_next = g_sleep_head;
+    g_sleep_head = t;
 }
 
-void sch_sleep(uint64_t ns)
+void schedule_timeout_ns(uint64_t ns)
 {
-    if (ns == 0) {
+    if (ns == 0ULL) {
         sched_yield();
         return;
     }
 
-    struct sched_entity *self = g_current;
+    rq_lock();
+    task_t *self = this_rq()->curr;
     if (!self || self->is_idle) {
+        rq_unlock();
         return;
     }
 
-    uint64_t now = sched_now_ns();
+    uint64_t now = timer_now_ns();
     uint64_t deadline = (ns > UINT64_MAX - now) ? UINT64_MAX : (now + ns);
+    self->state = TASK_INTERRUPTIBLE;
+    sleep_insert_locked(self, deadline);
+    rq_unlock();
 
-    sched_sleep_insert(self, deadline);
-    sched_block(SCHED_BLOCKED);
+    schedule();
+}
+
+void sch_sleep(uint64_t ns)
+{
+    schedule_timeout_ns(ns);
 }
 
 void sched_loop(void)
 {
     for (;;) {
-        sched_wake_expired_sleepers(sched_now_ns());
-        sched_drain_reap_list();
-        if (g_rq_head) {
-            sched_switch_to(SCHED_RUNNABLE);
+        rq_lock();
+        struct rq *rq = this_rq();
+        wake_expired_sleepers_locked(timer_now_ns(), rq);
+        reap_drain_locked(rq->curr);
+        bool has_work = (rq->head != NULL);
+        rq_unlock();
+
+        if (has_work) {
+            schedule();
         } else {
-            __asm__ __volatile__("hlt");
+            __asm__ volatile("hlt");
         }
     }
 }

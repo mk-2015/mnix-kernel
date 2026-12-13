@@ -1,25 +1,20 @@
 #pragma once
 
+typedef int pid_t;
+typedef unsigned long long tid_t;
+
 #include <common.h>
 
-typedef uint64_t sched_id_t;
-
-enum sched_state {
-    SCHED_UNUSED = 0,
-    SCHED_RUNNABLE,
-    SCHED_RUNNING,
-    SCHED_BLOCKED,
-    SCHED_ZOMBIE
+enum task_state {
+    TASK_UNUSED = 0,
+    TASK_RUNNING,
+    TASK_INTERRUPTIBLE,
+    TASK_UNINTERRUPTIBLE,
+    TASK_ZOMBIE,
+    TASK_DEAD
 };
 
-struct sched_entity;
-
-struct sched_ops {
-    void (*on_exit)(struct sched_entity *se);
-    void (*reap)(struct sched_entity *se);
-};
-
-struct sched_ctx {
+struct task_context {
     uint64_t r15;
     uint64_t r14;
     uint64_t r13;
@@ -29,46 +24,63 @@ struct sched_ctx {
     uint64_t rip;
 };
 
-struct sched_entity {
-    sched_id_t              id;
-    enum sched_state        state;
-    bool                    is_idle;
-    uint32_t                time_slice;
-    uint32_t                slice_left;
+struct task;
 
-    uint8_t                *stack_base;
-    size_t                  stack_size;
-    uint64_t                rsp;
-
-    void                   *owner;
-    const struct sched_ops *ops;
-
-    uint64_t wakeup_ns;
-    struct sched_entity *sleep_next;
-
-    void (*entry)(void *);
-    void *arg;
-
-    struct sched_entity    *rq_next;
+struct task_ops {
+    void (*on_exit)(struct task *self);
+    void (*reap)(struct task *self);
 };
 
-void                 sched_init(void);
-void                 sched_entity_init(struct sched_entity *se,
-                                       sched_id_t id,
-                                       uint8_t *stack_base,
-                                       size_t stack_size,
-                                       void (*entry)(void *),
-                                       void *arg,
-                                       bool is_idle,
-                                       void *owner,
-                                       const struct sched_ops *ops);
-void                 sched_enqueue(struct sched_entity *se);
-void                 sched_yield(void);
-void                 sched_block(enum sched_state block_state);
-void                 sched_wake(struct sched_entity *se);
-void                 sched_mark_zombie(struct sched_entity *se);
-void                 sched_tick(void);
-struct sched_entity *sched_current(void);
-void                 sch_sleep(uint64_t ns);
-void                 sched_loop(void) __attribute__((noreturn));
-uint64_t             sched_now_ns(void);
+typedef struct task {
+    pid_t                 pid;
+    tid_t                 tid;
+    enum task_state       state;
+    bool                  is_idle;
+    int                   on_cpu;
+    int                   cpu_affinity;
+
+    uint64_t              rsp;
+    uint8_t              *stack_base;
+    size_t                stack_size;
+
+    uint32_t              time_slice;
+    uint32_t              slice_left;
+    uint64_t              vruntime_ns;
+    uint64_t              wakeup_ns;
+
+    void                (*entry)(void *arg);
+    void                 *arg;
+    void                 *owner;
+    const struct task_ops *ops;
+
+    struct task          *rq_next;
+    struct task          *sleep_next;
+    struct task          *reap_next;
+} task_t;
+
+void     sched_init(void);
+void     sched_ap_init(uint32_t cpu_idx);
+void     sched_loop(void);
+void     sched_tick(void);
+void     schedule(void);
+void     sched_yield(void);
+void     sched_block(enum task_state block_state);
+void     try_to_wake_up(task_t *t);
+void     task_mark_zombie(task_t *t);
+void     sched_enqueue(task_t *t);
+task_t  *sched_current_task(void);
+uint64_t sched_now_ns(void);
+void     schedule_timeout_ns(uint64_t ns);
+void     sch_sleep(uint64_t ns);
+
+void task_init(task_t *t,
+               pid_t pid,
+               uint8_t *stack_base,
+               size_t stack_size,
+               void (*entry)(void *),
+               void *arg,
+               bool is_idle,
+               void *owner,
+               const struct task_ops *ops);
+
+extern void task_switch_arch(task_t *prev, task_t *next);

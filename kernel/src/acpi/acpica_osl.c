@@ -1,5 +1,5 @@
 #include <acpi.h>
-#include <stdarg.h> 
+#include <stdarg.h>
 
 #include <printk.h>
 #include <util.h>
@@ -8,6 +8,10 @@
 #include <mm/heap.h>
 #include <common.h>
 #include <sync/spinlock.h>
+#include <sync/semaphore.h>
+#include <sched/sched.h>
+#include <sched/kthread.h>
+#include <time.h>
 
 extern uint64_t hhdm;
 
@@ -225,7 +229,6 @@ void AcpiOsPrintf(const char *Format, ...)
     char raw[512];
     va_list args;
     va_start(args, Format);
-    /* Format with your snprintf/vsnprintf implementation */
     k_vsnprintf(raw, sizeof(raw), Format, args);
     va_end(args);
 
@@ -234,10 +237,6 @@ void AcpiOsPrintf(const char *Format, ...)
         kprintf(INFO, "%s", msg);
     }
 }
-
-#include <sync/semaphore.h>
-#include <sched/kthread.h>
-#include <mm/heap.h>
 
 /* --- Semaphores --- */
 
@@ -282,16 +281,27 @@ ACPI_STATUS AcpiOsWaitSemaphore(ACPI_SEMAPHORE Handle, UINT32 Units, UINT16 Time
         return (sema_down(sem, Units) == 0) ? AE_OK : AE_ERROR;
     }
 
-    /* Bounded spin/yield fallback until a tick/timer-aware sema_down_timeout exists */
-    uint32_t attempts = (uint32_t)Timeout * 2000U;
-    for (uint32_t i = 0; i < attempts; i++) {
+    uint64_t start_ns = timer_now_ns();
+    uint64_t timeout_ns = (uint64_t)Timeout * 1000000ULL;
+
+    for (;;) {
         if (sema_try_down(sem, Units) == 0) {
             return AE_OK;
         }
+        uint64_t now_ns = timer_now_ns();
+        if (now_ns > start_ns && (now_ns - start_ns) >= timeout_ns) {
+            return AE_TIME;
+        }
+        if (now_ns == 0ULL && start_ns == 0ULL) {
+            /* Fallback before active timer source is running */
+            static uint32_t spins = 0;
+            if (++spins > (uint32_t)Timeout * 2000U) {
+                spins = 0;
+                return AE_TIME;
+            }
+        }
         sched_yield();
     }
-
-    return AE_TIME;
 }
 
 ACPI_STATUS AcpiOsSignalSemaphore(ACPI_SEMAPHORE Handle, UINT32 Units)
@@ -345,10 +355,11 @@ ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE Type,
     struct kthread_attr attr = {
         .name = "acpi_worker",
         .stack_size = KTHREAD_DEFAULT_STACK_SIZE,
-        .detached = true
+        .detached = true,
+        .pid = 0
     };
 
-    ktid_t tid = 0;
+    tid_t tid = 0;
     if (kthread_create(&tid, &attr, mnix_acpi_exec_trampoline, job) != 0) {
         kfree(job);
         return AE_ERROR;
@@ -359,27 +370,34 @@ ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE Type,
 
 void AcpiOsWaitEventsComplete(void)
 {
-    /* Yield briefly so any in-flight detached ACPI workers can progress */
     sched_yield();
 }
 
 ACPI_THREAD_ID AcpiOsGetThreadId(void)
 {
     struct kthread *cur = kthread_self();
-    if (!cur) {
-        return (ACPI_THREAD_ID)1;
+    if (cur) {
+        return (ACPI_THREAD_ID)cur->tid;
     }
-    return (ACPI_THREAD_ID)cur->tid;
+    task_t *t = sched_current_task();
+    if (t) {
+        return (ACPI_THREAD_ID)t->tid;
+    }
+    return (ACPI_THREAD_ID)1;
 }
 
 /* --- Timing & Delay --- */
 
 UINT64 AcpiOsGetTimer(void)
 {
-    /* Returns time in 100ns units; replace with TSC/HPET/PIT ticks when ready */
-    static uint64_t ticks_100ns = 0;
-    ticks_100ns += 10000ULL; /* ~1ms step per call */
-    return ticks_100ns;
+    /* ACPICA expects 100ns units */
+    uint64_t ns = timer_now_ns();
+    if (ns > 0ULL) {
+        return ns / 100ULL;
+    }
+    static uint64_t fallback_100ns = 0;
+    fallback_100ns += 10000ULL;
+    return fallback_100ns;
 }
 
 void AcpiOsStall(UINT32 Microseconds)
@@ -388,7 +406,15 @@ void AcpiOsStall(UINT32 Microseconds)
         return;
     }
 
-    /* Rough spin loop (~100 iterations/us on typical x86); calibrate with PIT/TSC */
+    uint64_t start_ns = timer_now_ns();
+    uint64_t wait_ns = (uint64_t)Microseconds * 1000ULL;
+    if (start_ns > 0ULL) {
+        while ((timer_now_ns() - start_ns) < wait_ns) {
+            __asm__ __volatile__("pause");
+        }
+        return;
+    }
+
     uint64_t loops = (uint64_t)Microseconds * 100ULL;
     while (loops-- > 0ULL) {
         __asm__ __volatile__("pause");
@@ -402,8 +428,17 @@ void AcpiOsSleep(UINT64 Milliseconds)
         return;
     }
 
-    /* Without a timer-driven sleep queue yet, stall in short chunks and yield */
-    uint64_t remaining_us = Milliseconds * 1000ULL;
+    uint64_t ns = (Milliseconds > UINT64_MAX / 1000000ULL)
+                  ? UINT64_MAX
+                  : (Milliseconds * 1000000ULL);
+    if (timer_now_ns() > 0ULL) {
+        sch_sleep(ns);
+        return;
+    }
+
+    uint64_t remaining_us = (Milliseconds > UINT64_MAX / 1000ULL)
+                            ? UINT64_MAX
+                            : (Milliseconds * 1000ULL);
     while (remaining_us > 0ULL) {
         uint32_t chunk = (remaining_us > 1000ULL) ? 1000U : (uint32_t)remaining_us;
         AcpiOsStall(chunk);

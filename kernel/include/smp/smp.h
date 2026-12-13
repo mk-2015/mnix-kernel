@@ -16,3 +16,4 @@ void              smp_init(void);
 uint32_t          smp_cpu_count(void);
 uint32_t          smp_online_count(void);
 const struct cpu_local *smp_get_cpu(uint32_t index);
+uint32_t smp_this_cpu_index(void);
