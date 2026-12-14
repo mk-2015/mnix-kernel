@@ -14,6 +14,7 @@
 #include <mm/heap.h>
 #include <sched/sched.h>
 #include <sched/kthread.h>
+#include <fs/vfs.h>
 #include <tty/tty.h>
 #include <arch/gdt.h>
 #include <arch/idt.h>
@@ -171,7 +172,7 @@ void kmain(void)
     tty_clear();
 
     kprintf(INFO, "MNIX booting...\n");
-    kprintf(DEBUG, "MINX Compiled in %s at %s\n", __DATE__, __TIME__);
+    kprintf(DEBUG, "MNIX Compiled in %s at %s\n", __DATE__, __TIME__);
     kprintf(INFO, "Loading GDT & IDT...\n");
     gdt_init();
     idt_init();
@@ -214,6 +215,10 @@ void kmain(void)
     kprintf(INFO, "Bringing up SMP...\n");
     smp_init();
     kprintf(INFO, "CPUs online %d\n", smp_online_count());
+
+    // someday
+    //kprintf(INFO, "Loading VFS Subsystem...\n");
+    //vfs_init();
 
     kprintf(INFO, "Loading remaining subsystem drivers...\n");
     int failure = dmg_load_subsystem_drivers();
