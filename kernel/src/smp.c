@@ -44,9 +44,14 @@ static inline uint64_t smp_rdmsr(uint32_t msr)
 static uint32_t smp_read_lapic_id(void)
 {
     uint64_t apic_phys = smp_rdmsr(MSR_IA32_APIC_BASE) & IA32_APIC_BASE_ADDR_MASK;
-    if (apic_phys == 0ULL) {
+    if (apic_phys == 0ULL || hhdm == 0ULL) {
         return 0U;
     }
+
+    if (!vmm_ensure_hhdm_mapped(apic_phys, 0x1000ULL)) {
+        return 0U;
+    }
+
     volatile uint32_t *lapic_id_reg =
         (volatile uint32_t *)(uintptr_t)(apic_phys + hhdm + LAPIC_ID_REG_OFFSET);
     return (*lapic_id_reg >> 24) & 0xFFU;

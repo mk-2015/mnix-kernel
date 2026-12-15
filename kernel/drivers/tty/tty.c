@@ -4,7 +4,7 @@
 #include <dmg/dmg.h>
 #include <sched/sched.h>
 
-#define TTY_HARD_LIMIT 512
+#define TTY_HARD_LIMIT 1024     
 
 #ifndef __DEBUG__
 static

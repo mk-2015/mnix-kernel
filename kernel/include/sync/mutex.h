@@ -19,8 +19,8 @@ typedef struct mutex {
     struct mutex_waiter  *wait_tail;
 } mutex_t;
 
-#define MUTEX_INIT_STATIC() { \
-    .guard = SPINLOCK_INIT_STATIC(), \
+#define MUTEX_INIT_STATIC { \
+    .guard = SPINLOCK_INIT, \
     .locked = false, \
     .owner = NULL, \
     .wait_head = NULL, \

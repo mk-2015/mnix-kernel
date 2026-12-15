@@ -216,9 +216,8 @@ void kmain(void)
     smp_init();
     kprintf(INFO, "CPUs online %d\n", smp_online_count());
 
-    // someday
-    //kprintf(INFO, "Loading VFS Subsystem...\n");
-    //vfs_init();
+    kprintf(INFO, "Loading VFS Subsystem...\n");
+    vfs_init();
 
     kprintf(INFO, "Loading remaining subsystem drivers...\n");
     int failure = dmg_load_subsystem_drivers();

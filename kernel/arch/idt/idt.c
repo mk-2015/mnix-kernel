@@ -1,3 +1,5 @@
+#include <mm/copy.h>
+#include <smp/smp.h>
 #include <arch/idt.h>
 #include <arch/gdt.h>
 #include <kpanic.h>
@@ -50,6 +52,8 @@ static const char *const exception_names[32] = {
     "Reserved (31)"
 };
 
+extern const void *arch_ex_table_lookup_fixup(uint64_t rip);
+
 static void idt_set_gate(uint8_t vec, void *handler, uint8_t ist, uint8_t flags)
 {
     uint64_t addr = (uint64_t)handler;
@@ -64,6 +68,21 @@ static void idt_set_gate(uint8_t vec, void *handler, uint8_t ist, uint8_t flags)
 
 void interrupt_dispatch(struct interrupt_frame *frame)
 {
+    if (kpanic_in_progress() && smp_this_cpu_index() != kpanic_owner_cpu()) {
+        for (;;) {
+            disable_interrupts();
+            halt();
+        }
+    }
+
+    if (frame->int_no == 14) {
+        uint64_t fixup = arch_ex_table_find_fixup(frame->rip);
+        if (fixup != 0) {
+            frame->rip = fixup;
+            return;
+        }
+    }
+
     if (frame->int_no < 32) {
         bool from_user = (frame->cs & 3) == 3;
         panic(frame, "CPU Exception %llu: %s (%s)",

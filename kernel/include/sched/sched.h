@@ -5,6 +5,11 @@ typedef unsigned long long tid_t;
 
 #include <common.h>
 
+#define SCHED_NICE_MIN          (-20)
+#define SCHED_NICE_MAX          19
+#define SCHED_NICE_DEFAULT      0
+#define SCHED_NICE_0_WEIGHT     1024ULL
+
 enum task_state {
     TASK_UNUSED = 0,
     TASK_RUNNING,
@@ -32,30 +37,36 @@ struct task_ops {
 };
 
 typedef struct task {
-    pid_t                 pid;
-    tid_t                 tid;
-    enum task_state       state;
-    bool                  is_idle;
-    int                   on_cpu;
-    int                   cpu_affinity;
+    pid_t                  pid;          /* offset 0  (4 bytes) */
+    int                    on_cpu;       /* offset 4  (4 bytes) */
+    tid_t                  tid;          /* offset 8  (8 bytes) */
+    enum task_state        state;        /* offset 16 (4 bytes) */
+    int                    cpu_affinity; /* offset 20 (4 bytes) */
+    int                    nice;         /* offset 24 (4 bytes) */
+    bool                   is_idle;      /* offset 28 (1 byte + 3 pad -> 32) */
+    uint64_t               rsp;          /* offset 32 (8 bytes) */
 
-    uint64_t              rsp;
-    uint8_t              *stack_base;
-    size_t                stack_size;
+    uint64_t               weight;
+    uint8_t               *stack_base;
+    size_t                 stack_size;
 
-    uint32_t              time_slice;
-    uint32_t              slice_left;
-    uint64_t              vruntime_ns;
-    uint64_t              wakeup_ns;
+    uint32_t               time_slice;
+    uint32_t               slice_left;
+    uint64_t               slice_ns;
+    uint64_t               vruntime_ns;
+    uint64_t               vdeadline_ns;
+    uint64_t               wakeup_ns;
 
-    void                (*entry)(void *arg);
-    void                 *arg;
-    void                 *owner;
+    void                 (*entry)(void *arg);
+    void                  *arg;
+    void                  *owner;
     const struct task_ops *ops;
 
-    struct task          *rq_next;
-    struct task          *sleep_next;
-    struct task          *reap_next;
+    struct task           *rq_next;
+    struct task           *sleep_next;
+    struct task           *reap_next;
+
+    bool                   kmode;
 } task_t;
 
 void     sched_init(void);
@@ -72,6 +83,8 @@ task_t  *sched_current_task(void);
 uint64_t sched_now_ns(void);
 void     schedule_timeout_ns(uint64_t ns);
 void     sch_sleep(uint64_t ns);
+
+void     sched_set_nice(task_t *t, int nice);
 
 void task_init(task_t *t,
                pid_t pid,

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <common.h>
 
-#define TTY_DEFAULT_MAX 256
+#define TTY_DEFAULT_MAX 512
 #define TTY_CURRENT     ((size_t)-1)
 #define TTY_AUTO        ((size_t)-2)
 
@@ -25,7 +25,7 @@ struct tty {
     bool crnl;
 };
 
-#define MAX_TTY_DEF 64
+#define MAX_TTY_DEF 512
 
 void tty_set_max_tty(size_t max);
 size_t tty_get_max_tty(void);

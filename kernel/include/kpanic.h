@@ -3,6 +3,9 @@
 #include <arch/idt.h>
 
 void kpanic(const char *file, int line, const struct interrupt_frame *frame, const char *fmt, ...);
+void     kpanic_stop_if_remote(void);
+uint32_t kpanic_owner_cpu(void);
+bool     kpanic_in_progress(void);
 
 #define panic(frame, x, ...) \
 do { \

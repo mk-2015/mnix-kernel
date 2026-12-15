@@ -24,6 +24,18 @@ SECTIONS
         __serial_probe_end = .;
     }
 
+    .vfs_fs_init : ALIGN(8) {
+        __start_vfs_fs_init = .;
+        KEEP(*(.vfs_fs_init))
+        __stop_vfs_fs_init = .;
+    }
+
+    .ex_table : ALIGN(8) {
+        __start_ex_table = .;
+        *(.ex_table)
+        __stop_ex_table = .;
+    }
+
     .data ALIGN(CONSTANT(COMMONPAGESIZE)) :
     {
         *(.data .data.*)
