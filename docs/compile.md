@@ -15,7 +15,6 @@
 ```bash
 git clone --depth 1 https://github.com/mk-2015/mnix-kernel.git mnix
 cd mnix
-rm -rf .git
 ```
 
 - step 2: Download the third party dependincies
@@ -30,4 +29,3 @@ chmod +x deps.sh
 ```bash
 make -j$(nproc)
 ```
-

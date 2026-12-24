@@ -10,6 +10,7 @@
 - Makefile
 - Any shell
 - Xorriso
+- OVMF
 
 ## Steps
 
